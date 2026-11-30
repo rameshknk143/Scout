@@ -23,6 +23,7 @@ import sys
 import json
 import argparse
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -40,6 +41,17 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+
+def _decode_json(value, default):
+    """Decode a JSONB column. psycopg2 already decodes JSONB to Python
+    objects, so json.loads() on a returned list/dict raises TypeError;
+    decode only raw text."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return json.loads(value) if value else default
+    return value
 
 
 class DataTier(str, Enum):
@@ -144,6 +156,10 @@ class RotationDatabase:
                     
                     CREATE INDEX IF NOT EXISTS idx_batches_week 
                         ON rotation_batches(year, week_number);
+
+                    -- Required by save_batch()'s ON CONFLICT (week_number, year).
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_week
+                        ON rotation_batches(week_number, year);
                     
                     CREATE INDEX IF NOT EXISTS idx_batches_status 
                         ON rotation_batches(status);
@@ -172,6 +188,11 @@ class RotationDatabase:
                     
                     CREATE INDEX IF NOT EXISTS idx_progress_week 
                         ON category_progress(year, week_number);
+
+                    -- Required by update_category_progress()'s
+                    -- ON CONFLICT (category, week_number, year).
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_progress_category_week
+                        ON category_progress(category, week_number, year);
                     
                     -- Weekly reports
                     CREATE TABLE IF NOT EXISTS weekly_reports (
@@ -224,12 +245,12 @@ class RotationDatabase:
                         week_number=row['week_number'],
                         year=row['year'],
                         status=row['status'],
-                        categories=json.loads(row['categories']) if row['categories'] else [],
+                        categories=_decode_json(row['categories'], []),
                         target_asins=row['target_asins'],
                         actual_asins=row['actual_asins'] or 0,
                         started_at=str(row['started_at']) if row['started_at'] else None,
                         completed_at=str(row['completed_at']) if row['completed_at'] else None,
-                        overflow_categories=json.loads(row['overflow_categories']) if row['overflow_categories'] else []
+                        overflow_categories=_decode_json(row['overflow_categories'], [])
                     )
                 
                 # Create new pending batch
@@ -599,12 +620,12 @@ class BatchScheduler:
                         week_number=row['week_number'],
                         year=row['year'],
                         status=row['status'],
-                        categories=json.loads(row['categories']) if row['categories'] else [],
+                        categories=_decode_json(row['categories'], []),
                         target_asins=row['target_asins'],
                         actual_asins=row['actual_asins'] or 0,
                         started_at=str(row['started_at']) if row['started_at'] else None,
                         completed_at=str(row['completed_at']) if row['completed_at'] else None,
-                        overflow_categories=json.loads(row['overflow_categories']) if row['overflow_categories'] else []
+                        overflow_categories=_decode_json(row['overflow_categories'], [])
                     ))
                 return batches
 
@@ -637,8 +658,13 @@ class RotationEngine:
         # Ensure tables exist
         self.db.ensure_tables()
         
-        # Get or create batch
-        batch = self.scheduler.get_or_create_batch(week, year)
+        # Get or create batch. get_or_create_batch lives on the database
+        # layer, not the scheduler (BatchScheduler has create_weekly_batch,
+        # which builds a batch from priorities). A freshly created batch
+        # carries no categories, so fill it via the scheduler.
+        batch = self.db.get_or_create_batch(week, year)
+        if not batch.categories:
+            batch = self.scheduler.create_weekly_batch(week, year)
         
         if batch.status == BatchStatus.COMPLETED:
             logger.info(f"Week {week}/{year} already completed. Generating report.")
