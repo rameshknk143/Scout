@@ -24,6 +24,15 @@ from registry.amazon_schema import AmazonSchema
 HERE = Path(__file__).parent
 IST = ZoneInfo('Asia/Kolkata')
 DAYS = ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')
+
+# last_error values proving the fetch path itself is blocked (Amazon serves
+# no product cards / no product title), not that the task is bad. Such tasks
+# must not be resurrected daily: re-trying them pins every run to the same
+# poisoned tasks while newer weeks starve. Observed Nov 2026: the same four
+# week-2026-10-05 list tasks reached 41 attempts this way, every scheduled
+# run dying after 3-4 consecutive empty_or_blocked_list failures.
+BLOCKED_ERRORS = frozenset({'empty_or_blocked_list',
+                            'No product title: blocked or unsupported page'})
 _sessions = threading.local()
 
 
@@ -99,10 +108,17 @@ class Ledger:
             execute_values(cur,'INSERT INTO scrape_week_tasks(task_id,week_start,due_date,kind,path,payload) VALUES %s ON CONFLICT DO NOTHING',[(t['task_id'],week,t['due_date'],t['kind'],t['path'],Json(t['payload'])) for t in tasks])
 
     def recover(self):
-        """Re-probe exhausted work daily without resetting the attempt history."""
+        """Re-probe exhausted work daily without resetting the attempt history.
+
+        Tasks that died proving the fetch path is blocked stay EXHAUSTED
+        until a human reviews the fetch path (proxy/source). Transient
+        failures are still revived.
+        """
         with self.connection() as conn,conn.cursor() as cur:
             cur.execute("""UPDATE scrape_week_tasks SET status='RETRY',next_attempt=NOW(),lease_token=NULL,lease_until=NULL
-                WHERE status='EXHAUSTED' AND next_attempt<=NOW()-INTERVAL '24 hours'""")
+                WHERE status='EXHAUSTED' AND next_attempt<=NOW()-INTERVAL '24 hours'
+                AND (last_error IS NULL OR last_error <> ALL(%s))""",
+                (sorted(BLOCKED_ERRORS),))
 
     def storage_guard(self):
         with self.connection() as conn,conn.cursor() as cur:
@@ -316,6 +332,7 @@ def main(argv=None):
     parser.add_argument('--max-tasks',type=int,default=1000);parser.add_argument('--minutes',type=int,default=100)
     parser.add_argument('--workers',type=int,default=2)
     parser.add_argument('--details-only',action='store_true',help='Bounded detail-delivery canary')
+    parser.add_argument('--require-proxy',action='store_true',help='Refuse fetch modes when SCOUT_PROXY is unset')
     args=parser.parse_args(argv)
     if args.max_tasks<1 or args.minutes<1:parser.error('Budgets must be positive')
     if not 1<=args.workers<=4:parser.error('Workers must be between 1 and 4')
@@ -337,6 +354,13 @@ def main(argv=None):
         ledger.seed(plan,week)
         ledger.recover()
         ledger.heartbeat('RUNNING',{'week_start':str(week)})
+        if args.require_proxy:
+            import collector_optimized as collector
+            if not collector.PROXY_URL:
+                detail={'error':'proxy_missing','detail':'SCOUT_PROXY is not set; direct GitHub egress is blocked by Amazon (empty_or_blocked_list on every list task). Set the SCOUT_PROXY repository secret or switch the collection source. Canary modes without --require-proxy still let an engineer test the fetch path.'}
+                ledger.heartbeat('ERROR',detail)
+                print(json.dumps({'event':'proxy_missing',**detail}),flush=True)
+                return 1
         tick=run_due(ledger,today,minutes=args.minutes,max_tasks=args.max_tasks,workers=args.workers)
         ledger.heartbeat('DEGRADED' if tick['failed'] else 'OK',tick)
         print(json.dumps({'event':'worker_tick',**tick}),flush=True)
